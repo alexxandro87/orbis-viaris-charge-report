@@ -2684,11 +2684,11 @@ export class Colonnina {
     if (tipo !== 2) return;
     let r;
     try { r = await this.chiamata(azione, payload || {}); }
-    catch (e) { this.log("sys", "errore in " + azione + ": " + (e.message || e)); ws.send(JSON.stringify([4, id, "InternalError", msgErrore(e).slice(0, 100), {}])); return; }
+    catch (e) { this.log("sys", "errore in " + azione + ": " + (e.message || e)); this.invia(ws, [4, id, "InternalError", msgErrore(e).slice(0, 100), {}]); return; }
     const out = r === undefined ? [4, id, "NotImplemented", "", {}] : [3, id, r];
     // empty acknowledgements ([3, id, {}] or just the time) are not logged: they say nothing and are most of the rows
     if (out[0] !== 3 || Object.keys(out[2] || {}).some((k) => k !== "currentTime")) this.log(">", JSON.stringify(out));
-    ws.send(JSON.stringify(out));
+    if (!this.invia(ws, out)) return;                          // connection dropped meanwhile: the charger resends at the next connection
     if (azione === "BootNotification") await this.avviaComandi(true);   // after the start send the offline settings and the card list
     else if (azione === "Heartbeat" && this.get("nomi_pendenti")) this.state.waitUntil(this.rimettiNomi());
     if (azione === "BootNotification") { /* already handled */ }
@@ -2750,7 +2750,8 @@ export class Colonnina {
       setTimeout(() => { if (this.attese.delete(id)) ris({ errore: "Nessuna risposta entro 15 secondi" }); }, 15000);
     });
     const out = [2, id, azione, payload || {}];
-    this.log(">", JSON.stringify(out)); ws.send(JSON.stringify(out));
+    this.log(">", JSON.stringify(out));
+    if (!this.invia(ws, out)) { this.attese.delete(id); return { errore: "Colonnina non collegata al server" }; }
     return await p;
   }
   // conConfig: at the charger's start also the offline settings; in later syncs only the list.
@@ -2826,7 +2827,14 @@ export class Colonnina {
     const id = "srv" + Date.now() + "x" + coda.length;
     this.put("attesa", { id, ts: Date.now(), azione: n.azione, n: n.azione === "SendLocalList" ? n.payload.localAuthorizationList.length : 0 });
     const out = [2, id, n.azione, n.payload];
-    this.log(">", JSON.stringify(out)); ws.send(JSON.stringify(out));
+    this.log(">", JSON.stringify(out));
+    if (!this.invia(ws, out)) { coda.unshift(n); this.put("coda", coda); this.put("attesa", null); }   // not sent: stays in the queue for the next connection
+  }
+  // send to the charger: with the connection already closed send() throws an unhandled exception (Cloudflare counts it as an
+  // error, e.g. with a connection that keeps dropping). Here it becomes a line in the log. Returns true if it went out.
+  invia(ws, out) {
+    try { ws.send(JSON.stringify(out)); return true; }
+    catch (_) { this.log("sys", "invio non riuscito, connessione chiusa: " + (typeof out[2] === "string" ? out[2] : "risposta a " + out[1])); return false; }
   }
   webSocketClose(ws, code, reason) { const cd = (this.get("cadute") || []).filter((t) => t > Date.now() - 86400000); cd.push(Date.now()); this.put("cadute", cd.slice(-50)); try { ws.close(code, reason); } catch (_) { /* already closed */ } this.log("sys", "connessione chiusa (" + code + ")"); }
   webSocketError(ws, e) { this.log("sys", "errore connessione: " + (e && e.message || e)); }
