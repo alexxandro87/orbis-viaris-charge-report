@@ -353,12 +353,12 @@ function icona(url) {
   }
   return null;
 }
-async function leggiConfig(env) {
+async function leggiConfig(env, pre) {                   // pre: meta row already read by the 6-hour cron (null if missing)
   const c = { ...CFG_DEFAULTS };
   const E = { url: env.CHARGER_URL, user: env.CHARGER_USER, password: env.CHARGER_PASSWORD, title: env.SITE_TITLE,
     tz: env.TIMEZONE, currency: env.CURRENCY, resend_key: env.RESEND_API_KEY, mail_from: env.MAIL_FROM };
   for (const [k, v] of Object.entries(E)) if (v) c[k] = v;
-  const r = await env.DB.prepare("SELECT valore FROM meta WHERE chiave='config'").first();
+  const r = pre !== undefined ? pre : await env.DB.prepare("SELECT valore FROM meta WHERE chiave='config'").first();
   if (r) { try { Object.assign(c, JSON.parse(r.valore)); } catch (_) { /* damaged value: ignored */ } }
   TITOLO = c.title || CFG_DEFAULTS.title;
   VALUTA = c.currency || CFG_DEFAULTS.currency;
@@ -437,37 +437,47 @@ async function inserisciSessioni(env, sess) {
   return nuove;
 }
 
-async function rimuoviDoppioni(env) {
-  // app sessions imported from Viaris must be marked 'viaris' like the others (fix for an earlier version)
-  await env.DB.prepare("UPDATE sessioni SET tag_tipo='viaris' WHERE cont_ini_wh=-1 AND tag_tipo='app'").run();
-  const r = await env.DB.prepare(
-    "DELETE FROM sessioni WHERE tag_tipo='viaris' AND EXISTS (" +
+// app sessions imported from Viaris must be marked 'viaris' like the others (fix for an earlier version),
+// then the Viaris copies of charges the site already has from OCPP are removed
+const sqlDoppioni = (env) => [env.DB.prepare("UPDATE sessioni SET tag_tipo='viaris' WHERE cont_ini_wh=-1 AND tag_tipo='app'"),
+  env.DB.prepare("DELETE FROM sessioni WHERE tag_tipo='viaris' AND EXISTS (" +
     " SELECT 1 FROM sessioni c WHERE c.tag_tipo<>'viaris' AND c.tag=sessioni.tag" +
-    " AND ABS(c.inizio_utc - sessioni.inizio_utc) <= 180)").run();
-  return r.meta.changes || 0;
+    " AND ABS(c.inizio_utc - sessioni.inizio_utc) <= 180)")];
+async function rimuoviDoppioni(env) {
+  const r = await env.DB.batch(sqlDoppioni(env));
+  return r[1].meta.changes || 0;
 }
 
 // attiva = 1 only for cards still on the charger and in state accepted (the others stay in the db for the history)
 const stmtTessereAttive = (env, tags) =>
   env.DB.prepare("UPDATE tessere SET attiva = CASE WHEN tag IN (SELECT value FROM json_each(?)) THEN 1 ELSE 0 END").bind(JSON.stringify(tags));
 
-async function salvaScarico(env, c, testoStorico, testoTessere) {
+// cx: context of the 6-hour cron (see scarica), with names and number of charges already read
+async function salvaScarico(env, c, testoStorico, testoTessere, cx) {
   const sess = parseStorico(testoStorico, c);
-  const nuove = await inserisciSessioni(env, sess);
+  // from the cron: if the site already has every charge of the charger, only those of the last 2 days of the history are
+  // inserted (the others are already there); if any is missing the whole history is inserted again, as before
+  let daInserire = sess;
+  if (cx && cx.nSess != null && cx.nSess >= sess.length && sess.length) {
+    const ultima = Math.max(...sess.map((x) => x[0] || 0));
+    daInserire = sess.filter((x) => !(x[0] < ultima - 2 * 86400));
+  }
+  const nuove = await inserisciSessioni(env, daInserire);
   const avvisi = [];
   if (testoTessere) {
     const st = env.DB.prepare("INSERT INTO tessere (tag, nome) VALUES (?,?) ON CONFLICT(tag) DO UPDATE SET nome = CASE WHEN excluded.nome <> '' THEN excluded.nome ELSE tessere.nome END");
     // the charger truncates long names or sometimes sends back an earlier, shorter name (SMITH for A 12 SMITH):
     // if the db name contains the one read, keep it
-    const vecchi = new Map((await env.DB.prepare("SELECT tag, nome FROM tessere").all()).results.map((r) => [r.tag, r.nome]));
+    const vecchi = await nomiDb(env, cx);
     const t = parseTessere(testoTessere).filter(([tag, nome]) => !vecchi.has(tag) || !norm(vecchi.get(tag)).includes(norm(nome)));
     const attive = rfidLeggi(testoTessere).filter((x) => x.id && x.stato === "0").map((x) => x.id);
     await env.DB.batch([...t.map((x) => st.bind(...x)), stmtTessereAttive(env, attive)]);
+    for (const [tag, nome] of t) if (nome || !vecchi.has(tag)) vecchi.set(tag, nome || vecchi.get(tag) || "");   // names as now in the db, for ripristinaNomi
     if (t.length) await syncNomi(env);
   }
-  await rimuoviDoppioni(env);
-  await env.DB.prepare("INSERT OR REPLACE INTO meta VALUES ('ultimo_scarico', ?)").bind(new Date().toISOString()).run();
-  await env.DB.prepare("DELETE FROM meta WHERE chiave='ultimo_errore'").run();
+  // a single batch: duplicates, time of the download, error cleared (and from the cron the charger's IP)
+  await env.DB.batch([...sqlDoppioni(env), env.DB.prepare("INSERT OR REPLACE INTO meta VALUES ('ultimo_scarico', ?)").bind(new Date().toISOString()),
+    env.DB.prepare("DELETE FROM meta WHERE chiave='ultimo_errore'"), ...((cx && cx.scritture) || [])]);
   return { lette: sess.length, nuove, avvisi };
 }
 
@@ -508,8 +518,8 @@ function rfidPercorsi(c) {
   if (!c.url || !/level=file/.test(c.tags_path || "")) return null;
   return { file: urlCompleto(c, c.tags_path), salva: urlCompleto(c, c.tags_path.replace("level=file", "level=save")) };
 }
-async function colonninaConfig(env) {               // configuration with the charger address, or a clear error
-  const c = await leggiConfig(env);
+async function colonninaConfig(env, cx) {           // configuration with the charger address, or a clear error (cx: 6-hour cron, already read)
+  const c = cx && cx.c ? cx.c : await leggiConfig(env);
   if (!c.url) throw new Error("Indirizzo della colonnina non impostato (scheda Impostazioni)");
   return c;
 }
@@ -523,21 +533,26 @@ async function ipDi(host) {
   return a.length ? a[a.length - 1].data : null;
 }
 
-async function scarica(env) {
+// The 6-hour cron passes a context cx (see scheduled) with settings, card names and number of charges read in one
+// DB.batch; scarica adds the card file just read, so ripristinaNomi does not read it again from the charger
+async function scarica(env, cx) {
   try {
-    const c = await colonninaConfig(env);
+    const c = await colonninaConfig(env, cx);
     const storico = await conTimeout(urlCompleto(c, c.history_path), c);
     let tessere = null;
     const per = rfidPercorsi(c);
     if (per) {
       try { tessere = await conTimeout(per.file, c); } catch (_) { /* optional */ }
-      if (tessere) { try { await rfidCache(env, rfidLeggi(tessere)); await rfidCopia(env, riempiNomi(rfidLeggi(tessere), await nomiDb(env))); } catch (_) { /* optional */ } }
+      if (tessere) { try { await rfidCache(env, rfidLeggi(tessere)); await rfidCopia(env, riempiNomi(rfidLeggi(tessere), await nomiDb(env, cx))); } catch (_) { /* optional */ } }
     }
-    const esito = await salvaScarico(env, c, storico, tessere);
+    let ipSql = null;
     try {                                                   // optional: if DNS does not answer the download is still valid
       const ip = await ipDi(new URL(c.url).hostname);
-      if (ip) await env.DB.prepare("INSERT OR REPLACE INTO meta VALUES ('ultimo_ip', ?)").bind(JSON.stringify({ ip, quando: new Date().toISOString() })).run();
+      if (ip) ipSql = env.DB.prepare("INSERT OR REPLACE INTO meta VALUES ('ultimo_ip', ?)").bind(JSON.stringify({ ip, quando: new Date().toISOString() }));
     } catch (_) { /* ignore */ }
+    if (cx) { cx.tessere = tessere; cx.scritture = ipSql ? [ipSql] : []; }
+    const esito = await salvaScarico(env, c, storico, tessere, cx);
+    if (ipSql && !cx) await ipSql.run();
     return esito;
   } catch (e) {
     const msg = `${new Date().toISOString()} ${e.message || e}`;
@@ -662,7 +677,8 @@ const PARAMETRI = {
 
 // When the charger receives the offline list over OCPP (SendLocalList) it rewrites its own card list WITHOUT names.
 // The names are put back from the site's database (max 25 characters, as the panel accepts).
-async function nomiDb(env) {
+async function nomiDb(env, cx) {                            // cx: 6-hour cron, names already read
+  if (cx && cx.nomi) return cx.nomi;
   return new Map((await env.DB.prepare("SELECT tag, nome FROM tessere").all()).results.map((r) => [r.tag, r.nome]));
 }
 function riempiNomi(lista, nomi) {
@@ -673,8 +689,8 @@ function riempiNomi(lista, nomi) {
   });
 }
 // returns: number of names put back, 0 if none was needed, -1 if postponed because the charger is busy
-async function ripristinaNomi(env) {
-  const c = await colonninaConfig(env);
+async function ripristinaNomi(env, cx) {                    // cx: from the 6-hour cron, with settings, names and card file just read
+  const c = await colonninaConfig(env, cx);
   if (!rfidPercorsi(c)) return 0;
   if (c.status_path) {
     try {
@@ -682,8 +698,8 @@ async function ripristinaNomi(env) {
       if (ev[0] && ev[0].stat && ev[0].stat.state !== 1) return -1;          // write only when the charger is free
     } catch (_) { return -1; }
   }
-  const prima = await rfidDallaColonnina(env);
-  const dopo = riempiNomi(prima, await nomiDb(env));
+  const prima = cx && cx.tessere ? rfidLeggi(cx.tessere) : await rfidDallaColonnina(env);
+  const dopo = riempiNomi(prima, await nomiDb(env, cx));
   const n = dopo.filter((x, i) => x.nome !== prima[i].nome).length;
   if (!n) return 0;
   await rfidScrivi(env, prima, dopo, false);
@@ -975,18 +991,20 @@ function registraChi(chiave, c) {
   const d = (CHI[chiave] ||= { n: 0, q: 0, f: 0 }); d.n++; d.q += c.q; d.f += c.f;
   if (c.q >= SOGLIA_PESANTE || c.f >= SOGLIA_PESANTE) CHI_PESANTI = CHI_PESANTI.concat([{ ts: Date.now(), chiave, q: c.q, f: c.f }]).slice(-20);
 }
+// merges the counts in memory into the saved ones (tutti = value read from consumo_chi) and resets them
+function chiUnisci(tutti) {
+  const chi = CHI, pes = CHI_PESANTI; CHI = {}; CHI_PESANTI = []; CHI_ULTIMO = Date.now();
+  if (!tutti || typeof tutti !== "object" || !tutti.giorni) tutti = { giorni: {}, pesanti: [] };
+  const oggi = new Date().toISOString().slice(0, 10), g = (tutti.giorni[oggi] ||= {});
+  for (const [k, v] of Object.entries(chi)) { const d = (g[k] ||= { n: 0, q: 0, f: 0 }); d.n += v.n; d.q += v.q; d.f += v.f; }
+  for (const k of Object.keys(tutti.giorni).sort().slice(0, -7)) delete tutti.giorni[k];   // 7 days
+  tutti.pesanti = (tutti.pesanti || []).concat(pes).filter((p) => p.ts > Date.now() - 7 * 864e5 && (p.q >= SOGLIA_PESANTE || p.f >= SOGLIA_PESANTE)).slice(-20);
+  return tutti;
+}
 async function salvaChi(env, forza) {
   if (!Object.keys(CHI).length && !CHI_PESANTI.length) return;
   if (!forza && Date.now() - CHI_ULTIMO < 60000) return;
-  const chi = CHI, pes = CHI_PESANTI; CHI = {}; CHI_PESANTI = []; CHI_ULTIMO = Date.now();
-  try {
-    const tutti = await leggiMeta(env, "consumo_chi", { giorni: {}, pesanti: [] }), oggi = new Date().toISOString().slice(0, 10);
-    const g = (tutti.giorni[oggi] ||= {});
-    for (const [k, v] of Object.entries(chi)) { const d = (g[k] ||= { n: 0, q: 0, f: 0 }); d.n += v.n; d.q += v.q; d.f += v.f; }
-    for (const k of Object.keys(tutti.giorni).sort().slice(0, -7)) delete tutti.giorni[k];   // 7 days
-    tutti.pesanti = (tutti.pesanti || []).concat(pes).filter((p) => p.ts > Date.now() - 7 * 864e5 && (p.q >= SOGLIA_PESANTE || p.f >= SOGLIA_PESANTE)).slice(-20);
-    await salvaMeta(env, "consumo_chi", tutti);
-  } catch (_) { /* accessory */ }
+  try { await salvaMeta(env, "consumo_chi", chiUnisci(await leggiMeta(env, "consumo_chi", null))); } catch (_) { /* accessory */ }
 }
 // ---------------------------------------------------- monthly counters of emails and messages (meta "contatori")
 // accumulated in memory during the request or the cron run and saved once at the end (2 queries): a send costs no query
@@ -1099,21 +1117,25 @@ const potenzaKw = (m) => { const x = m && m.dati && m.dati["Power.Active.Import"
 const energiaKwh = (m) => { const x = m && m.dati && m.dati["Energy.Active.Import.Register"]; if (!x) return null; const v = parseFloat(x.v); return isNaN(v) ? null : /^k/i.test(x.u) ? v : v / 1000; };
 // ------------------------------------------------ notices to users: summary at the end of the charge, then reminders while the car stays plugged in
 const AVVISI_DEF = { on: true, attesa: 10, sollecito: 60 };      // minutes after the end of the charge for the reminders (0 = none)
-async function leggiAvvisi(env) { return { ...AVVISI_DEF, ...(await leggiMeta(env, "avvisi_utenti_cfg", {})) }; }
+async function leggiAvvisi(env, pre) { return { ...AVVISI_DEF, ...(pre !== undefined ? pre : await leggiMeta(env, "avvisi_utenti_cfg", {})) }; }   // pre: value already read by the cron
 // ------------------------------------------------ automatic restart from the panel when the charger stays disconnected from the OCPP server
 // With an unstable connection the charger's OCPP client sometimes stops retrying until it restarts; without a connection the site
 // cannot send the OCPP Reset, but the charger's web panel often still answers: the simple restart is sent from there
 // (same as the panel button, type "hard"). Never the factory resets (factoryresetsoft / factoryresethard). Orbis panel only.
 const RIAVVIO_DEF = { on: false, min: 15, max: 3, ticket: false };   // off by default; minutes disconnected; at most this many restarts in 24 hours; automatic ticket check (off)
-async function leggiRiavvio(env) { return { ...RIAVVIO_DEF, ...(await leggiMeta(env, "riavvio_auto_cfg", {})) }; }
-async function riavvioAuto(env, live, ultimoIn, ora) {
-  const cfg = await leggiRiavvio(env), st = await leggiMeta(env, "riavvio_auto_stato", { tentativi: [] });
+async function leggiRiavvio(env, pre) { return { ...RIAVVIO_DEF, ...(pre !== undefined ? pre : await leggiMeta(env, "riavvio_auto_cfg", {})) }; }   // pre: value already read by the cron
+// pre (from the cron): { cfg, st } already read, plus the writes to queue for the run's final save
+async function riavvioAuto(env, live, ultimoIn, ora, pre = {}) {
+  const cfg = await leggiRiavvio(env, pre.cfg), st = pre.st !== undefined ? pre.st : await leggiMeta(env, "riavvio_auto_stato", { tentativi: [] });
   const prima = JSON.stringify(st);
   st.tentativi = (st.tentativi || []).filter((t) => t > ora - 86400e3);
   if (live.connessa) { st.giu_da = null; st.avvisato = false; }
   else st.giu_da = st.giu_da || ultimoIn || ora;              // disconnected since (last message received, if known)
   const da = live.connessa ? null : Math.min(st.giu_da, ultimoIn || st.giu_da);
-  const salva = async () => { if (JSON.stringify(st) !== prima) await salvaMeta(env, "riavvio_auto_stato", st); };
+  // without a restart the state goes with the run's final save; after a restart it is saved at once, so the attempt stays counted
+  const salva = async (subito) => { if (JSON.stringify(st) === prima) return;
+    if (pre.scritture && !subito) pre.scritture.push(env.DB.prepare("INSERT OR REPLACE INTO meta VALUES (?, ?)").bind("riavvio_auto_stato", JSON.stringify(st)));
+    else await salvaMeta(env, "riavvio_auto_stato", st); };
   if (!cfg.on || da == null || ora - da < cfg.min * 60000 || live.transazione_aperta) return salva();
   if (st.tentativi.length && ora - st.tentativi[st.tentativi.length - 1] < 3600e3) return salva();   // at most one an hour
   if (st.tentativi.length >= cfg.max) {
@@ -1137,17 +1159,22 @@ async function riavvioAuto(env, live, ultimoIn, ora) {
     }
   } catch (e) { esito = "pannello non raggiungibile (" + msgErrore(e) + ")"; }
   st.ultimo = { ts: ora, esito };
-  await salva();
+  await salva(true);
   const dett = "Colonnina scollegata dal server da " + durataIt(ora - da) + ": " + esito + " (tentativo " + st.tentativi.length + " di " + cfg.max + " in 24 ore)";
   await notifica(env, "Riavvio automatico della colonnina", dett, ora);
   try { await env.COLONNINA.get(env.COLONNINA.idFromName("colonnina")).fetch("https://do/log", { method: "POST", body: JSON.stringify({ testo: "Riavvio automatico: " + dett }) }); } catch (_) { /* optional */ }
 }
 const durataBreve = (ms) => { const m = Math.max(0, Math.round(ms / 60000)), h = Math.floor(m / 60); return h ? h + " h " + (m % 60) + " min" : m + " min"; };
 const dataOra = (ms, l = "it") => fmtData(LOCALE[l] || "it-IT").format(new Date(ms));
-async function avvisiUtenti(env, live, ora) {
-  const cfg = await leggiAvvisi(env), pr = live.prese && live.prese["1"], tx = live.ultima_tx, st = pr ? pr.status : "";
+// pre (from the cron): { cfg, rec, raw } already read, prep = prepaid cards just recomputed, scritture to queue for the final save
+async function avvisiUtenti(env, live, ora, pre = {}) {
+  const cfg = await leggiAvvisi(env, pre.cfg), pr = live.prese && live.prese["1"], tx = live.ultima_tx, st = pr ? pr.status : "";
   if (!cfg.on || !tx) return;
-  let rec = await leggiMeta(env, "avvisi_utenti", null);
+  let rec = pre.rec !== undefined ? pre.rec : await leggiMeta(env, "avvisi_utenti", null);
+  let mandata = false;                                      // after an email the record is saved at once, so it does not go out again at the next run
+  const salva = async () => { const v = JSON.stringify(rec); if (pre.raw !== undefined && v === pre.raw) return;
+    if (pre.scritture && !mandata) pre.scritture.push(env.DB.prepare("INSERT OR REPLACE INTO meta VALUES (?, ?)").bind("avvisi_utenti", v));
+    else await env.DB.prepare("INSERT OR REPLACE INTO meta VALUES (?, ?)").bind("avvisi_utenti", v).run(); };
   if (!rec || rec.chiave !== tx.id) rec = { chiave: tx.id };
   if (rec.m1 && !rec.m0) rec.m0 = rec.m1;                   // record from before v2.19.0: the first notice counts as the summary
   const vista = live.connessa && pr, aperta = tx.fine == null;
@@ -1166,22 +1193,25 @@ async function avvisiUtenti(env, live, ora) {
   else if (sospesa) { const t = Date.parse(pr.ts); fine = rec.da || (t && t <= ora + 120000 && ora - t < 6 * 3600e3 ? t : ora); }   // from the socket's timestamp if plausible, otherwise from when it was first seen
   else if (kwhLive !== null && rec.eda) fine = rec.eda;
   rec.da = fine;                                            // charging resuming resets the reminder countdown
-  const u = fine ? await utenteDiTessera(env, tx.tag) : null;
-  if (!u || !EMAIL_OK.test(u.nome)) { await salvaMeta(env, "avvisi_utenti", rec); return; }
   const collegata = vista && /^(Charging|Finishing|SuspendedEV|SuspendedEVSE|Preparing)$/.test(st);   // car still plugged in
+  // the card's user is needed only while an email is still due (summary or reminder): afterwards, no extra read
+  const serve = !rec.m0 || (collegata && ((!rec.m1 && cfg.attesa > 0) || (rec.m1 && !rec.m2 && cfg.sollecito > 0)));
+  const u = fine && serve ? await utenteDiTessera(env, tx.tag) : null;
+  if (!u || !EMAIL_OK.test(u.nome)) { await salva(); return; }
   const eLive = live.meter && live.meter.tx === tx.id ? energiaKwh(live.meter) : rec.e;   // open transaction: energy from the last meter sample of this charge
   const wh = tx.meter_ini == null ? null : tx.meter_fin != null ? tx.meter_fin - tx.meter_ini : (eLive != null ? Math.round(eLive * 1000) - tx.meter_ini : null);
   const kwh = wh === null ? null : Math.max(0, wh) / 1000;
   const stacca = "L'auto risulta ancora collegata alla colonnina: scollega il cavo e sposta l'auto, per lasciare il posto agli altri utenti.";
   const invia = async (p) => {                              // email
     const m = await inviaMail(env, u.nome, oggetto(p), mailRighe(p));
+    if (m === "inviata") mandata = true;
     return m === "inviata";
   };
   if (!rec.m0) {                                            // summary, once per charge
-    if (aperta && ora - fine < 5 * 60000) { await salvaMeta(env, "avvisi_utenti", rec); return; }   // suspended or stalled counter: must last at least 5 minutes (short pauses of the car do not count)
+    if (aperta && ora - fine < 5 * 60000) { await salva(); return; }   // suspended or stalled counter: must last at least 5 minutes (short pauses of the car do not count)
     if ((kwh !== null && kwh < 0.05) || ora - fine > 3600e3) rec.m0 = ora;   // empty charge, or finished more than an hour ago (e.g. after a deploy): no summary
     else {
-      const pp = await env.DB.prepare("SELECT prezzo_cent, residuo_cent FROM prepagate WHERE tag=?").bind(tx.tag).first();
+      const pp = pre.prep ? pre.prep.find((x) => x.tag === tx.tag) || null : await env.DB.prepare("SELECT prezzo_cent, residuo_cent FROM prepagate WHERE tag=?").bind(tx.tag).first();
       const msg = parti(u.lingua, (l) => {
         const r = [tm(l, "La ricarica con la tessera {tag} è terminata.", { tag: tx.tag }),
           tm(l, "Inizio: {inizio} - Fine: {fine} - Durata: {durata}.", { inizio: dataOra(tx.inizio, l), fine: dataOra(fine, l), durata: durataBreve(fine - tx.inizio) })];
@@ -1201,35 +1231,58 @@ async function avvisiUtenti(env, live, ora) {
     if (!rec.m1 && cfg.attesa > 0 && ora - fine >= cfg.attesa * 60000) { if (await prom()) rec.m1 = ora; }
     else if (rec.m1 && !rec.m2 && cfg.sollecito > 0 && ora - fine >= cfg.sollecito * 60000) { if (await prom()) rec.m2 = ora; }
   }
-  await salvaMeta(env, "avvisi_utenti", rec);
+  await salva();
 }
 
-let migrataIl = 0;                                          // encryption migration from the cron: at most once an hour per isolate
-// The cron runs every 5 minutes. A = checks on the charger now, B = slower checks from the site; both run at every run.
-async function verificaMalfunzionamenti(env, ora = Date.now()) {
+// The cron runs every 5 minutes and does every check at every run. On Cloudflare each call to the database or to the OCPP server
+// costs about 1 ms of CPU and the free plan allows 10 per invocation: the run reads everything it needs with a single DB.batch,
+// asks the OCPP server for state, events and prepaid charges with a single call and saves everything with a single final
+// DB.batch. Only the real actions (emails, blocks, restarts, notifications), which are rare, stay outside this scheme.
+const CRON_META = ["malfunzionamenti", "malfunzionamenti_stato", "malfunzionamenti_storico", "blocchi_pendenti", "avvisi_utenti_cfg", "avvisi_utenti",
+  "riavvio_auto_cfg", "riavvio_auto_stato", "ultimo_scarico", "ultimo_errore", "rfid_stato", "ultimo_backup", "ocpp_rifiuti", "ultimo_ip",
+  "consumo_chi", "cifratura_controllata"];
+async function verificaMalfunzionamenti(env, ora = Date.now(), opz = {}) {
   const A = true, B = true;   // every check at every run (the two alternating runs were dropped: they did not bring the cron under the CPU limit)
+  // reads: meta and number of cards always; prepaid cards, tickets and failed sign-ins live in tables the site creates by itself,
+  // so if one is missing the batch fails and is repeated without them (only on a database just created)
+  const base = [env.DB.prepare(`SELECT chiave, valore FROM meta WHERE chiave IN (${CRON_META.map(() => "?").join(",")})`).bind(...CRON_META),
+    env.DB.prepare("SELECT COUNT(*) n FROM tessere")];
+  const extra = [env.DB.prepare("SELECT * FROM prepagate"),
+    env.DB.prepare("SELECT s.tag, s.inizio_utc, s.cont_ini_wh AS ini, s.energia_wh AS wh FROM sessioni s JOIN prepagate p ON p.tag = s.tag WHERE s.inizio_utc >= p.dal / 1000"),
+    env.DB.prepare(SQL_TICKET_AUTO),
+    env.DB.prepare("SELECT nome, COUNT(*) n FROM tentativi WHERE ts > ? GROUP BY nome HAVING n >= 5").bind(Math.floor(ora / 1000) - 600)];
+  let rs;
+  try { rs = await env.DB.batch([...base, ...extra]); }
+  catch (_) { rs = [...await env.DB.batch(base), ...extra.map(() => null)]; }
+  const raw = Object.fromEntries(rs[0].results.map((r) => [r.chiave, r.valore]));
+  const M = (k, vuoto) => { try { return raw[k] !== undefined ? JSON.parse(raw[k]) : vuoto; } catch (_) { return vuoto; } };
+  const nTessere = rs[1].results[0].n, prepLista = rs[2] ? rs[2].results : [], prepSess = rs[3] ? rs[3].results : null;
+  const ticketRighe = rs[4] ? rs[4].results : null, tentativi = rs[5] ? rs[5].results : null;
+  const ins = env.DB.prepare("INSERT OR REPLACE INTO meta VALUES (?, ?)"), scritture = [];
   if (B) {
-    if (ora - migrataIl > 3600e3) { migrataIl = ora; try { await migraCifratura(env); } catch (_) { /* optional */ } }
-    try { await applicaBlocchiPendenti(env); } catch (_) { /* retry at the next run */ }
+    // encryption of old data: at most once an hour (it used to be once an hour per isolate, but the cron almost always starts
+    // in a new isolate and redid it at nearly every run)
+    if (ora - M("cifratura_controllata", 0) > 3600e3) {
+      scritture.push(ins.bind("cifratura_controllata", JSON.stringify(ora)));
+      try { await migraCifratura(env); } catch (_) { /* optional */ }
+    }
+    try { await applicaBlocchiPendenti(env, M("blocchi_pendenti", [])); } catch (_) { /* retry at the next run */ }
   }
-  // one D1 call for the three reads, in parallel with the state of the Durable Object
+  // a single call to the OCPP server: light state, events (unexpected restart) and, with prepaid cards, the charges seen over OCPP
   const DO = env.COLONNINA.get(env.COLONNINA.idFromName("colonnina"));
-  const [righe, live] = await Promise.all([
-    env.DB.batch(["malfunzionamenti", "malfunzionamenti_stato", "malfunzionamenti_storico"].map((k) => env.DB.prepare("SELECT valore FROM meta WHERE chiave=?").bind(k))),
-    DO.fetch("https://do/stato?leggero=1").then((r) => r.json()).catch(() => null),
-  ]);
+  const dal = prepLista.length ? Math.min(...prepLista.map((p) => p.dal)) : null;
+  const live = await DO.fetch("https://do/cron" + (dal !== null ? "?tx=" + dal : ""), { method: "POST" }).then((r) => r.json()).catch(() => null);
   if (!live) return;
-  const grezzo = (i) => (righe[i].results[0] || {}).valore;
-  const leggi = (i, vuoto) => { try { return grezzo(i) !== undefined ? JSON.parse(grezzo(i)) : vuoto; } catch (_) { return vuoto; } };
-  const cfg = await leggiMalf(env, righe[0].results[0] || null), stato = leggi(1, {}), storico = leggi(2, []);
+  const cfg = await leggiMalf(env, raw.malfunzionamenti !== undefined ? { valore: raw.malfunzionamenti } : null), stato = M("malfunzionamenti_stato", {}), storico = M("malfunzionamenti_storico", []);
   const ext = stato._ext || (stato._ext = {});
+  const cfgRiavvio = M("riavvio_auto_cfg", {});
+  let prep = null;
   if (A) {
-    try { await controlloPrepagate(env, ora); } catch (_) { /* optional */ }
-    try { await avvisiUtenti(env, live, ora); } catch (_) { /* optional */ }   // after the prepaid check: the summary carries the updated remaining credit
+    try { prep = await controlloPrepagate(env, ora, { lista: prepLista, sess: prepSess, st: live, scritture }); } catch (_) { /* optional */ }
+    try { await avvisiUtenti(env, live, ora, { cfg: M("avvisi_utenti_cfg", {}), rec: M("avvisi_utenti", null), raw: raw.avvisi_utenti, prep, scritture }); } catch (_) { /* optional */ }   // after the prepaid check: the summary carries the updated remaining credit
   }
-  try { await ticketAutoTutti(env, live); } catch (_) { /* retry at the next round */ }   // tickets "my card does not work" / "the charge does not start"
-  let eventiDO = [];
-  if (A) { try { eventiDO = await (await DO.fetch("https://do/malf-eventi", { method: "POST" })).json(); } catch (_) { /* no events */ } }
+  try { await ticketAutoTutti(env, live, { cfg: cfgRiavvio, righe: ticketRighe || undefined }); } catch (_) { /* retry at the next round */ }   // tickets "my card does not work" / "the charge does not start"
+  const eventiDO = A ? live.malf_eventi || [] : [];
   const on = (id) => cfg.regole[id].on, v = (id) => cfg.regole[id].min;
   const pr = live.prese && live.prese["1"], tx = live.transazione_aperta, ultimoIn = live.ultimo_in || live.ultimo_msg || null;
   const hbMin = Math.ceil(((live.heartbeat && live.heartbeat.voluto) || 300) / 60);
@@ -1238,20 +1291,19 @@ async function verificaMalfunzionamenti(env, ora = Date.now()) {
   const guasto = pr && (stP === "Faulted" || cod);
   const cond = {};
   if (A) Object.assign(cond, {
-    connessione: { da: live.connessa ? null : (ultimoIn || prima("connessione")), dett: ultimoIn ? "Ultimo messaggio ricevuto: " + dataIt(ultimoIn) : "Nessun messaggio ricevuto dopo l'ultimo avvio del server" },
-    battito: { da: live.connessa && ultimoIn ? ultimoIn : null, dett: "Ultimo messaggio ricevuto: " + (ultimoIn ? dataIt(ultimoIn) : "-"), minimo: 2 * hbMin },
+    connessione: { da: live.connessa ? null : (ultimoIn || prima("connessione")), dett: () => ultimoIn ? "Ultimo messaggio ricevuto: " + dataIt(ultimoIn) : "Nessun messaggio ricevuto dopo l'ultimo avvio del server" },
+    battito: { da: live.connessa && ultimoIn ? ultimoIn : null, dett: () => "Ultimo messaggio ricevuto: " + (ultimoIn ? dataIt(ultimoIn) : "-"), minimo: 2 * hbMin },
     presa: { da: guasto ? prima("presa") : null, dett: guasto ? "Stato della presa: " + stP + (cod ? " - " + cod + (ERRORI_OCPP[cod] ? " (" + ERRORI_OCPP[cod] + ")" : "") : "") : "" },
     presa_nd: { da: stP === "Unavailable" ? prima("presa_nd") : null, dett: "La presa risulta non disponibile (Unavailable)" },
     presa_ferma: { da: /^(Preparing|SuspendedEV|SuspendedEVSE|Finishing)$/.test(stP) ? prima("presa_ferma") : null, dett: "Stato della presa: " + stP + " (cavo collegato, nessuna ricarica in corso)" },
-    lunga: { da: tx ? tx.inizio : null, dett: tx ? "Ricarica della tessera " + tx.tag + " iniziata il " + dataIt(tx.inizio) : "" },
+    lunga: { da: tx ? tx.inizio : null, dett: () => tx ? "Ricarica della tessera " + tx.tag + " iniziata il " + dataIt(tx.inizio) : "" },
     aperta: { da: tx && stP === "Available" ? prima("aperta") : null, dett: "Risulta una ricarica aperta ma la presa è libera" },
     nomi: { da: live.nomi_pendenti && !tx && !/^(Charging|Preparing|SuspendedEV|SuspendedEVSE|Finishing)$/.test(stP) ? prima("nomi") : null, dett: "I nomi delle tessere non sono stati rimessi sulla colonnina dopo l'invio della lista" },
     lista: { da: live.lista && live.lista.ok === false && !live.sync_pendente ? prima("lista") : null, dett: "L'ultimo invio della lista tessere alla colonnina non è andato a buon fine" },
   });
   if (B) {
-    const sc = await env.DB.prepare("SELECT valore FROM meta WHERE chiave='ultimo_scarico'").first();
-    const er = await env.DB.prepare("SELECT valore FROM meta WHERE chiave='ultimo_errore'").first();
-    cond.scarico = { da: sc ? Date.parse(sc.valore) : null, dett: "Ultimo scarico riuscito: " + (sc ? dataIt(Date.parse(sc.valore)) : "-") + (er ? ". Ultimo errore: " + er.valore.slice(0, 200) : "") };
+    const sc = raw.ultimo_scarico, er = raw.ultimo_errore;
+    cond.scarico = { da: sc !== undefined ? Date.parse(sc) : null, dett: () => "Ultimo scarico riuscito: " + (sc !== undefined ? dataIt(Date.parse(sc)) : "-") + (er !== undefined ? ". Ultimo errore: " + er.slice(0, 200) : "") };
   }
   const ora1h = ora - 3600e3;
   if (A) {
@@ -1263,7 +1315,7 @@ async function verificaMalfunzionamenti(env, ora = Date.now()) {
     cond.energia = { da: ferma ? (st.da || ora) : (nuova ? null : (st.da || null)), extra: { e: kwhTot, ts: mts }, dett: "Contatore fermo a " + kwhTot.toFixed(2) + " kWh durante la ricarica della tessera " + tx.tag };
   } else cond.energia = { da: null };
   // measure thresholds (fire at once)
-  try { await riavvioAuto(env, live, ultimoIn, ora); } catch (_) { /* retry at the next run */ }
+  try { await riavvioAuto(env, live, ultimoIn, ora, { cfg: cfgRiavvio, st: M("riavvio_auto_stato", { tentativi: [] }), scritture }); } catch (_) { /* retry at the next run */ }
   const cadute = (live.cadute || []).filter((t) => t > ora1h).length;
   cond.riconnessioni = { da: cadute >= v("riconnessioni") ? prima("riconnessioni") : null, dett: cadute + " cadute della connessione nell'ultima ora" };
   const sf = live.sfasa && ora - live.sfasa.ts < 86400e3 ? live.sfasa.ms : null;
@@ -1277,17 +1329,12 @@ async function verificaMalfunzionamenti(env, ora = Date.now()) {
   if (B) {
   // from the site: cards, backup, sign-ins, connections with a wrong token
   if (on("tessere")) {
-    const nCol = ((await leggiMeta(env, "rfid_stato", [])) || []).length, nDb = (await env.DB.prepare("SELECT COUNT(*) n FROM tessere").first()).n;
+    const nCol = (M("rfid_stato", []) || []).length, nDb = nTessere;
     cond.tessere = { da: nCol !== nDb ? prima("tessere") : null, dett: "Tessere sulla colonnina: " + nCol + ", sul sito: " + nDb };
   }
-  const bk = await env.DB.prepare("SELECT valore FROM meta WHERE chiave='ultimo_backup'").first();
-  cond.backup = { da: bk ? Date.parse(bk.valore) : null, dett: "Ultimo backup scaricato: " + (bk ? dataIt(Date.parse(bk.valore)) : "-") };
-  if (on("login")) {
-    try {
-      const t = await env.DB.prepare("SELECT nome, COUNT(*) n FROM tentativi WHERE ts > ? GROUP BY nome HAVING n >= 5").bind(Math.floor(ora / 1000) - 600).all();
-      cond.login = { da: t.results.length ? prima("login") : null, dett: "Troppi accessi falliti per: " + t.results.map((x) => x.nome).join(", ") };
-    } catch (_) { /* table not created yet */ }
-  }
+  const bk = raw.ultimo_backup;
+  cond.backup = { da: bk !== undefined ? Date.parse(bk) : null, dett: () => "Ultimo backup scaricato: " + (bk !== undefined ? dataIt(Date.parse(bk)) : "-") };
+  if (on("login") && tentativi) cond.login = { da: tentativi.length ? prima("login") : null, dett: "Troppi accessi falliti per: " + tentativi.map((x) => x.nome).join(", ") };   // no table yet: no check
   if (on("limiti_cf") && env.CF_API_TOKEN && env.CF_ACCOUNT_ID) {          // today's usage (UTC) against the free-plan limits
     const cf = await consumiCloudflare(env), g = cf.giorni && cf.giorni[0];
     if (g) {
@@ -1298,7 +1345,7 @@ async function verificaMalfunzionamenti(env, ora = Date.now()) {
       cond.limiti_cf = { da: sopra.length ? prima("limiti_cf") : null, dett: "Oggi (UTC): " + sopra.map(([n, x, l]) => `${n} ${x.toLocaleString("it-IT")} su ${l.toLocaleString("it-IT")} (${Math.round(x / l * 100)}%)`).join("; ") };
     }
   }
-  const rt = (await leggiMeta(env, "ocpp_rifiuti", [])).filter((t) => t > ora1h).length;
+  const rt = (M("ocpp_rifiuti", []) || []).filter((t) => t > ora1h).length;
   cond.token = { da: rt >= v("token") ? prima("token") : null, dett: rt + " tentativi di collegamento OCPP con codice segreto sbagliato nell'ultima ora" };
   // settings read from the charger (at most once an hour)
   if (on("parametri") && live.connessa) {
@@ -1321,6 +1368,7 @@ async function verificaMalfunzionamenti(env, ora = Date.now()) {
   }
   }
   for (const [id, c] of Object.entries(cond)) {
+    const dett = () => typeof c.dett === "function" ? (c.dett = c.dett()) : c.dett;   // descriptions with dates: built only when a notice goes out
     const r = cfg.regole[id], d = MALF[id], st = stato[id] || {};
     const soglia = d.tipo === "durata" ? Math.max(r.min, c.minimo || 0) * 60000 : 0;
     const attivo = r.on && c.da != null && ora - c.da >= soglia;
@@ -1328,15 +1376,15 @@ async function verificaMalfunzionamenti(env, ora = Date.now()) {
     if (attivo) {
       let n = { ...st, da: c.da, ...(c.extra || {}) };
       if (!n.reg) { n.reg = true; storico.unshift({ id, dal: c.da, al: null }); }
-      if (r.not && !n.nSent) { await notifica(env, d.label, c.dett + " - soglia " + sogliaTxt, ora); n.nSent = true; }
+      if (r.not && !n.nSent) { await notifica(env, d.label, dett() + " - soglia " + sogliaTxt, ora); n.nSent = true; }
       if (!n.notificato) {
         if (!r.mail) { if (n.nSent) { n.notificato = ora; n.esito = "notifica"; } }
         else if (cfg.a.length) {
           const m = await inviaMail(env, cfg.a, `Malfunzionamento: ${d.label} - ${TITOLO}`,
-            mailMalf("Malfunzionamento: " + d.label, [c.dett, "Dura da: " + dataIt(c.da) + " (" + durataIt(ora - c.da) + ")", "Soglia impostata: " + sogliaTxt, "Malfunction: " + d.label]), cfg.cc);
+            mailMalf("Malfunzionamento: " + d.label, [dett(), "Dura da: " + dataIt(c.da) + " (" + durataIt(ora - c.da) + ")", "Soglia impostata: " + sogliaTxt, "Malfunction: " + d.label]), cfg.cc);
           n.esito = m; if (m === "inviata") n.notificato = ora;
-          else if (!n.nSent && !n.notif) { n.notif = true; await notifica(env, d.label, c.dett + " (email non inviata)", ora); }
-        } else if (!n.nSent && !n.notif) { n.notif = true; await notifica(env, d.label, c.dett + " (nessun destinatario email)", ora); }
+          else if (!n.nSent && !n.notif) { n.notif = true; await notifica(env, d.label, dett() + " (email non inviata)", ora); }
+        } else if (!n.nSent && !n.notif) { n.notif = true; await notifica(env, d.label, dett() + " (nessun destinatario email)", ora); }
       }
       stato[id] = n;
     } else if (st.reg) {
@@ -1354,7 +1402,7 @@ async function verificaMalfunzionamenti(env, ora = Date.now()) {
   // single events: unexpected restart (from the charger), public IP change, firmware change
   const eventi = eventiDO.filter((x) => x.id === "riavvio");
   if (B) {
-    const ip = await leggiMeta(env, "ultimo_ip", null);
+    const ip = M("ultimo_ip", null);
     if (ip && ip.ip) { if (ext.ip && ext.ip !== ip.ip) eventi.push({ id: "ip", ts: ora, dett: "L'indirizzo IP pubblico è passato da " + ext.ip + " a " + ip.ip }); ext.ip = ip.ip; }
   }
   const fw = A && live.boot && live.boot.firmwareVersion;
@@ -1369,12 +1417,18 @@ async function verificaMalfunzionamenti(env, ora = Date.now()) {
     storico.unshift({ id: x.id, dal: x.ts, al: x.ts, evento: true, inviata: m === "inviata" });
   }
   storico.length = Math.min(storico.length, 100);
-  // a single DB.batch; state and history are written again only when they changed
-  const ins = env.DB.prepare("INSERT OR REPLACE INTO meta VALUES (?, ?)"), scritture = [ins.bind("monitor_ultimo", JSON.stringify(ora))];
+  // a single DB.batch with everything the run queued; state and history are rewritten only if they changed
+  scritture.push(ins.bind("monitor_ultimo", JSON.stringify(ora)));
   const nuovoStato = JSON.stringify(stato), nuovoStorico = JSON.stringify(storico);
-  if (nuovoStato !== grezzo(1)) scritture.push(ins.bind("malfunzionamenti_stato", nuovoStato));
-  if (nuovoStorico !== grezzo(2)) scritture.push(ins.bind("malfunzionamenti_storico", nuovoStorico));
-  await env.DB.batch(scritture);
+  if (nuovoStato !== raw.malfunzionamenti_stato) scritture.push(ins.bind("malfunzionamenti_stato", nuovoStato));
+  if (nuovoStorico !== raw.malfunzionamenti_storico) scritture.push(ins.bind("malfunzionamenti_storico", nuovoStorico));
+  if (opz.chi) {                                            // "What it costs": the run's counts (this batch included) go in the same write
+    registraChi(opz.chi.chiave, { q: opz.chi.c.q + 1, f: opz.chi.c.f });
+    scritture.push(ins.bind("consumo_chi", JSON.stringify(chiUnisci(M("consumo_chi", null)))));
+    opz.chi.fatto = true;
+  }
+  try { await env.DB.batch(scritture); }
+  catch (e) { if (opz.chi) opz.chi.fatto = false; throw e; }
 }
 
 // ------------------------------------------------ minimal PDF (text only, no libraries)
@@ -1718,8 +1772,8 @@ async function conBloccate(env, lista) {
   for (const x of out) { const p = pre.find((y) => y.tag === x.id); if (p) x.prepagata = { residuo_cent: p.residuo_cent, bloccata: p.bloccata }; }
   return out;
 }
-async function applicaBlocchiPendenti(env) {
-  const pend = await leggiMeta(env, "blocchi_pendenti", []);
+async function applicaBlocchiPendenti(env, pre) {      // pre: list already read by the cron
+  const pend = pre !== undefined ? pre : await leggiMeta(env, "blocchi_pendenti", []);
   for (const p of pend.slice(0, 5)) await bloccaTessera(env, p.tag, p.stato === "1");
 }
 
@@ -1732,10 +1786,13 @@ const eurC = (c) => (c / 100).toFixed(2).replace(".", ",");
 async function prepagateDO(env, dal) {                     // OCPP server state plus the charges seen through OCPP since the oldest activation
   try { return await (await env.COLONNINA.get(env.COLONNINA.idFromName("colonnina")).fetch("https://do/stato?tx=" + dal)).json(); } catch (_) { return null; }
 }
-async function prepagateCalcola(env, lista, st) {
+// sess (from the cron): downloaded charges of every prepaid card, already read in one go (tag, inizio_utc, ini, wh)
+async function prepagateCalcola(env, lista, st, sess) {
   const out = [];
   for (const p of lista) {
-    const righe = (await env.DB.prepare("SELECT cont_ini_wh AS ini, energia_wh AS wh FROM sessioni WHERE tag=? AND inizio_utc>=?").bind(p.tag, Math.floor(p.dal / 1000)).all()).results.map((r) => ({ ...r, aperta: false }));
+    const righe = (sess ? sess.filter((r) => r.tag === p.tag && r.inizio_utc >= Math.floor(p.dal / 1000))
+      : (await env.DB.prepare("SELECT cont_ini_wh AS ini, energia_wh AS wh FROM sessioni WHERE tag=? AND inizio_utc>=?").bind(p.tag, Math.floor(p.dal / 1000)).all()).results)
+      .map((r) => ({ ini: r.ini, wh: r.wh, aperta: false }));
     let aperta = null;
     for (const x of (st && st.tx) || []) {
       if (x.tag !== p.tag || x.inizio < p.dal || x.meter_ini == null) continue;
@@ -1785,12 +1842,13 @@ async function avvisaPrepagata(env, c, tipo, extra = {}) {
   await inviaMail(env, u.nome, oggetto(p), mailRighe(p));
 }
 // recompute all prepaid cards (or one): cache for the OCPP server, block/unblock, notices. opz.aggiunto = credit just added to opz.tag
+// from the cron: opz.lista, opz.sess and opz.st already read, opz.scritture = updates queued for the run's final save
 async function controlloPrepagate(env, ora, opz = {}) {
-  const lista = (await env.DB.prepare("SELECT * FROM prepagate" + (opz.tag ? " WHERE tag=?" : "")).bind(...(opz.tag ? [opz.tag] : [])).all()).results;
+  const lista = opz.lista || (await env.DB.prepare("SELECT * FROM prepagate" + (opz.tag ? " WHERE tag=?" : "")).bind(...(opz.tag ? [opz.tag] : [])).all()).results;
   if (!lista.length) return [];
-  const st = await prepagateDO(env, Math.min(...lista.map((p) => p.dal)));
+  const st = opz.st !== undefined ? opz.st : await prepagateDO(env, Math.min(...lista.map((p) => p.dal)));
   const DO = env.COLONNINA.get(env.COLONNINA.idFromName("colonnina"));
-  const out = await prepagateCalcola(env, lista, st);
+  const out = await prepagateCalcola(env, lista, st, opz.sess);
   for (const c of out) {
     const stor = c.storico;
     let bloccata = c.bloccata, avvisata = c.avvisata, sbloccata = false;
@@ -1809,9 +1867,12 @@ async function controlloPrepagate(env, ora, opz = {}) {
     }
     if (opz.aggiunto && opz.tag === c.tag) await avvisaPrepagata(env, c, "ricaricato", { aggiunto: opz.aggiunto, sbloccata });
     else if (c.residuo_cent > 0 && c.residuo_cent <= c.soglia_cent && !avvisata && !bloccata) { await avvisaPrepagata(env, c, "basso"); avvisata = 1; stor.push({ ts: ora, tipo: "avviso", v: c.residuo_cent }); }
+    const subito = bloccata !== c.bloccata || avvisata !== c.avvisata;   // block, unblock or notice: saved at once
     c.bloccata = bloccata; c.avvisata = avvisata; c.storico = stor.slice(-50);
-    await env.DB.prepare("UPDATE prepagate SET residuo_wh=?, residuo_cent=?, calcolato=?, aperta=?, bloccata=?, avvisata=?, storico=? WHERE tag=?")
-      .bind(c.residuo_wh, c.residuo_cent, ora, c.aperta_tx ? JSON.stringify(c.aperta_tx) : null, bloccata, avvisata, JSON.stringify(c.storico), c.tag).run();
+    const agg = env.DB.prepare("UPDATE prepagate SET residuo_wh=?, residuo_cent=?, calcolato=?, aperta=?, bloccata=?, avvisata=?, storico=? WHERE tag=?")
+      .bind(c.residuo_wh, c.residuo_cent, ora, c.aperta_tx ? JSON.stringify(c.aperta_tx) : null, bloccata, avvisata, JSON.stringify(c.storico), c.tag);
+    if (opz.scritture && !subito) opz.scritture.push(agg);   // no block or notice: with the run's final save
+    else await agg.run();
   }
   return out;
 }
@@ -2126,15 +2187,23 @@ async function riavviaPerTicket(env, live, id) {
   try { await env.COLONNINA.get(env.COLONNINA.idFromName("colonnina")).fetch("https://do/log", { method: "POST", body: JSON.stringify({ testo: "Riavvio per il ticket R-" + id + ": " + esito }) }); } catch (_) { /* optional */ }
   return esito;
 }
-async function ticketAutoTutti(env, live) {
-  if (!(await leggiRiavvio(env)).ticket) return;
-  const r = (await env.DB.prepare("SELECT id FROM ticket WHERE stato IN ('aperto','gestione') AND tipo IN ('funziona','colonnina') ORDER BY id LIMIT 20").all()).results;
-  for (const x of r) { try { await ticketAuto(env, x.id, live); } catch (_) { /* retry at the next round */ } }
+const SQL_TICKET_AUTO = "SELECT * FROM ticket WHERE stato IN ('aperto','gestione') AND tipo IN ('funziona','colonnina') ORDER BY id LIMIT 20";
+// pre (from the cron): cfg = restart settings already read, righe = tickets already read with SQL_TICKET_AUTO
+async function ticketAutoTutti(env, live, pre = {}) {
+  const cfg = await leggiRiavvio(env, pre.cfg);
+  if (!cfg.ticket) return;
+  const r = pre.righe || (await env.DB.prepare(SQL_TICKET_AUTO).all()).results;
+  for (const x of r) { try { await ticketAuto(env, x.id, live, { cfg, riga: x }); } catch (_) { /* retry at the next round */ } }
 }
-async function ticketAuto(env, id, live) {
-  if (!(await leggiRiavvio(env)).ticket) return;
-  const r = await env.DB.prepare("SELECT * FROM ticket WHERE id=?").bind(id).first();
+async function ticketAuto(env, id, live, pre = {}) {
+  if (!(await leggiRiavvio(env, pre.cfg)).ticket) return;
+  const r = pre.riga || await env.DB.prepare("SELECT * FROM ticket WHERE id=?").bind(id).first();
   if (!r || !TICKET_APERTI.includes(r.stato)) return;
+  if (pre.riga) {                                           // from the cron: first the details only, so tickets already handled are not fully decrypted at every run
+    let ex = null; try { const v = await decifra(env, r.extra, r.utente + "|ticket_extra"); ex = v ? JSON.parse(v) : null; } catch (_) { /* empty */ }
+    const f = ex && ex.auto && ex.auto.fase;
+    if (!ex || !ex.tessera || f === "fatto" || f === "admin") return;
+  }
   const t = await ticketLeggi(env, r), x = t.extra || {}, tag = x.tessera;
   if (!tag) return;
   const a = x.auto || { fase: "nuovo", da: Date.now(), passi: [] };
@@ -2612,6 +2681,13 @@ export class Colonnina {
     if (req.headers.get("upgrade") !== "websocket") {
       if (req.method === "POST") {
         if (new URL(req.url).pathname === "/malf-eventi") { const l = this.get("malf_eventi") || []; this.put("malf_eventi", []); return json(l); }
+        if (new URL(req.url).pathname === "/cron") {             // 5-minute check: light state, events and (with ?tx=) the charges for prepaid cards, in one call
+          const q = new URL(req.url).searchParams, ev = this.get("malf_eventi") || [];
+          if (ev.length) this.put("malf_eventi", []);
+          const out = { ...this.stato(false), malf_eventi: ev };
+          if (q.has("tx")) { out.credito_stop = this.get("credito_stop") || null; out.tx = [...this.sql.exec("SELECT id, tag, inizio, meter_ini, meter_fin, fine FROM transazioni WHERE inizio >= ? ORDER BY id", +q.get("tx"))]; }
+          return json(out);
+        }
         if (new URL(req.url).pathname === "/heartbeat") {        // new interval from Settings
           const b = await req.json(); this.put("hb_voluto", b.s); await this.applicaHeartbeat(); return json({ ok: true });
         }
@@ -3765,8 +3841,18 @@ export default {
   async scheduled(ev, env, ctx) {
     const c = { q: 0, f: 0 }; CHI_F = c; const env2 = { ...env, DB: contaDb(env.DB, c) };
     const chiave = ev.cron === "*/5 * * * *" ? "cron ogni 5 minuti" : "cron ogni 6 ore";
-    const fine = () => { registraChi(chiave, c); return salvaContatori(env).then(() => salvaChi(env, true)); };
-    if (ev.cron === "*/5 * * * *") { ctx.waitUntil(verificaMalfunzionamenti(env2).catch(() => {}).then(fine)); return; }   // monitoring check
-    ctx.waitUntil(leggiConfig(env2).then((cf) => (cf.auto && cf.url ? scarica(env2).catch(() => { /* the error is saved in meta */ }).then(() => ripristinaNomi(env2)) : null)).catch(() => {}).then(fine));
+    const chi = { chiave, c, fatto: false };   // the 5-minute check saves its own counts in its final write
+    const fine = () => { if (!chi.fatto) registraChi(chiave, c); return salvaContatori(env).then(() => salvaChi(env, true)); };
+    if (ev.cron === "*/5 * * * *") { ctx.waitUntil(verificaMalfunzionamenti(env2, Date.now(), { chi }).catch(() => {}).then(fine)); return; }   // monitoring check
+    // 6 hours: settings, card names and number of charges in one DB.batch, shared by the download and the names check
+    const cx = {};
+    const avvio = env2.DB.batch([env2.DB.prepare("SELECT valore FROM meta WHERE chiave='config'"), env2.DB.prepare("SELECT tag, nome FROM tessere"),
+      env2.DB.prepare("SELECT COUNT(*) n FROM sessioni WHERE tag_tipo IS NULL OR tag_tipo<>'viaris'")]).then(async (r) => {
+      cx.c = await leggiConfig(env2, r[0].results[0] || null);
+      cx.nomi = new Map(r[1].results.map((x) => [x.tag, x.nome]));
+      cx.nSess = r[2].results[0].n;
+      return cx.c;
+    });
+    ctx.waitUntil(avvio.then((cf) => (cf.auto && cf.url ? scarica(env2, cx).catch(() => { /* the error is saved in meta */ }).then(() => ripristinaNomi(env2, cx)) : null)).catch(() => {}).then(fine));
   },
 };
